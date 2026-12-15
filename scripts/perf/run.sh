@@ -2,9 +2,106 @@
 set -euo pipefail
 umask 077
 
-usage() { printf 'Usage: %s service-binary loadgen-binary new-output-directory [traffic|idle|profile]\n' "$0" >&2; exit 2; }
+usage() { printf 'Usage: %s service-binary loadgen-binary new-output-directory [traffic|idle|profile]\n       %s --local service-binary loadgen-binary new-output-directory [benchmark options...]\n       %s --loadgen loadgen-binary endpoint ca.pem token-file new-output-directory [benchmark options...]\n' "$0" "$0" "$0" >&2; exit 2; }
+if [[ ${1:-} == --local ]]; then
+  [[ $# -ge 4 ]] || usage
+  service=$2
+  loadgen=$3
+  output_dir=$4
+  shift 4
+  [[ -x $service && -x $loadgen && ! -e $output_dir ]] || usage
+  port=${TIDEMQ_PERF_PORT:-7410}
+  [[ $port =~ ^[0-9]{1,5}$ ]] || { printf 'TIDEMQ_PERF_PORT must be an integer in 1024..55500\n' >&2; exit 2; }
+  port=$((10#$port))
+  (( port >= 1024 && port <= 55500 )) || { printf 'TIDEMQ_PERF_PORT must be an integer in 1024..55500\n' >&2; exit 2; }
+  console_assets=${TIDEMQ_PERF_CONSOLE_ASSETS:-}
+  if [[ -n $console_assets && ( ! -s $console_assets/index.html || ! -s $console_assets/.vite/manifest.json ) ]]; then
+    printf 'Configured console assets must include non-empty index.html and .vite/manifest.json: %s\n' "$console_assets" >&2
+    exit 2
+  fi
+  command -v curl >/dev/null && command -v perl >/dev/null
+  mkdir -p -- "$output_dir"
+  output_dir=$(cd -- "$output_dir" && pwd -P)
+  private_directory=$(mktemp -d "${TMPDIR:-/tmp}/tidemq-perf.XXXXXXXX")
+  fixture=$private_directory/core
+  service_pid=
+  ready=false
+  cleanup_local() {
+    local status=$?
+    trap - EXIT INT TERM
+    if [[ -n $service_pid ]] && kill -0 "$service_pid" 2>/dev/null; then
+      kill -TERM "$service_pid" 2>/dev/null || true
+      for ((attempt=0; attempt<50; attempt++)); do kill -0 "$service_pid" 2>/dev/null || break; sleep 0.1; done
+      if kill -0 "$service_pid" 2>/dev/null; then kill -KILL "$service_pid" 2>/dev/null || true; fi
+      wait "$service_pid" 2>/dev/null || true
+    fi
+    if [[ -f $private_directory/service.log ]]; then
+      if [[ -s $fixture/access.token ]]; then
+        perl -e '
+          my ($token_path, $log_path) = @ARGV;
+          open my $token_file, "<", $token_path or die "Cannot read access token";
+          chomp(my $secret = <$token_file> // "");
+          close $token_file or die "Cannot close access token";
+          open my $log_file, "<", $log_path or die "Cannot read service log";
+          while (my $line = <$log_file>) {
+            $line =~ s/\Q$secret\E/[REDACTED]/g;
+            print $line or die "Cannot write redacted service log";
+          }
+          close $log_file or die "Cannot close service log";
+        ' "$fixture/access.token" "$private_directory/service.log" > "$output_dir/service.log"
+      else
+        cp "$private_directory/service.log" "$output_dir/service.log"
+      fi
+      if [[ $ready != true ]]; then tail -n 30 "$output_dir/service.log" >&2; fi
+    fi
+    rm -rf -- "$private_directory"
+    exit "$status"
+  }
+  trap cleanup_local EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+  bash "$repo/deploy/local/generate.sh" rf1 "$fixture"
+  mkdir -p -- "$fixture/console"
+  if [[ -n $console_assets ]]; then
+    cp -R "$console_assets/." "$fixture/console/"
+  else
+    mkdir -p -- "$fixture/console/.vite" "$fixture/console/assets"
+    printf '%s\n' '{"index.html":{"file":"assets/index.js","isEntry":true}}' > "$fixture/console/.vite/manifest.json"
+    printf '%s\n' '// minimal console stub for local perf harness' > "$fixture/console/assets/index.js"
+    printf '%s\n' '<!doctype html><html><script type="module" src="/assets/index.js"></script></html>' > "$fixture/console/index.html"
+  fi
+  management=$((port + 1000))
+  console_port=$((port + 1033))
+  perl -pi -e "s/127\\.0\\.0\\.1:7410/127.0.0.1:$port/g; s/127\\.0\\.0\\.1:8410/127.0.0.1:$management/g; s/127\\.0\\.0\\.1:8443/127.0.0.1:$console_port/g; s#https://localhost:8443#https://localhost:$console_port#g" "$fixture/node-1.toml"
+  cp "$fixture/node-1.toml" "$output_dir/service-config.toml"
+  "$service" serve --config "$fixture/node-1.toml" > "$private_directory/service.log" 2>&1 &
+  service_pid=$!
+  printf '%s\n' "$service_pid" > "$output_dir/service.pid"
+  ready=false
+  for ((attempt=0; attempt<200; attempt++)); do
+    kill -0 "$service_pid" 2>/dev/null || { printf 'Local service exited during startup\n' >&2; exit 1; }
+    if curl --fail --silent --max-time 1 "http://127.0.0.1:$management/readyz" >/dev/null; then ready=true; break; fi
+    sleep 0.1
+  done
+  [[ $ready == true ]] || { printf 'Local service did not become ready\n' >&2; exit 1; }
+  "$loadgen" --endpoint "127.0.0.1:$port" --ca "$fixture/ca.pem" \
+    --token-file "$fixture/access.token" --output-dir "$output_dir/measurement" "$@"
+  exit 0
+fi
+if [[ ${1:-} == --loadgen ]]; then
+  [[ $# -ge 6 ]] || usage
+  loadgen=$2
+  endpoint=$3
+  ca=$4
+  token_file=$5
+  output_dir=$6
+  shift 6
+  [[ -x $loadgen && ! -e $output_dir ]] || usage
+  exec "$loadgen" --endpoint "$endpoint" --ca "$ca" --token-file "$token_file" --output-dir "$output_dir" "$@"
+fi
 [[ $# -ge 3 && $# -le 4 ]] || usage
-[[ $(uname -s) == Linux ]] || { printf 'This harness requires Linux\n' >&2; exit 2; }
+[[ $(uname -s) == Linux ]] || { printf 'The managed-service harness requires Linux; use --loadgen with a running loopback service on macOS\n' >&2; exit 2; }
 service=$(realpath -- "$1")
 loadgen=$(realpath -- "$2")
 [[ -x $service && -x $loadgen && ! -e $3 ]] || usage

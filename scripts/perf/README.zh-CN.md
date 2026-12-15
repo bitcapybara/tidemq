@@ -2,15 +2,42 @@
 
 本工具通过真实 Rust SDK 访问独立 TideMQ 进程。适用于 RF1 combined 的可复现基线、长轮询前后对比和 CPU 热点诊断；不修改运行时或 CI。不要使用 `cargo test` 耗时代表吞吐。
 
+## 三场景负载入口
+
+`run.sh --loadgen` 可在 macOS 与 GNU/Linux 共用同一客户端入口；`run.sh --local` 会在两种系统上生成临时 RF1 fixture、启动 loopback 服务、运行负载并清理自己启动的服务：
+
+```sh
+bash scripts/perf/run.sh --local target/release/tidemq \
+  target/release/examples/single_node_bench ./run-full \
+  --mode full-chain --steady-seconds 60
+```
+
+稳态 receive-only 会按代使用新 consumer group 反复读取同一热数据集；每代使用不重叠的样本序号。完整 ledger/window 项只保留在途消息，完成后归并计数并回收结构；精确的每条延迟用 8-byte 样本保留到测量结束。`--ledger-budget-bytes` 同时约束在途状态、乱序完成标记和延迟样本；预算耗尽会使测量失败，不会截断样本或静默缩短窗口。
+
+阶段 0 尚未修改 SDK/server：`--data-shards`、`--connections-per-shard`、非默认 prefetch、自动批处理和非默认批量时限等当前阶段不支持的配置会明确报错。`--local` 不依赖 Linux 采样工具；旧三参数 `run.sh service loadgen output` 仍是 Linux 专用采样 harness，macOS 上可用 `--local` 或 `--loadgen`。
+
+`sweep.sh` 接受 endpoint、CA、token 与一个新输出目录，遍历 partitions × data shards × connections × producer batch size；当前 SDK/server 不支持的组合写入 `status=unsupported`，其余组合走上述相同入口。
+
+## 构建优化 profile 与 PGO
+
+```sh
+PERF_PROFILE=release-perf bash scripts/perf/build.sh ./perf-binaries
+bash scripts/perf/pgo.sh generate /absolute/path/pgo-run
+```
+
+`build.sh` 默认仍构建 `release`；`release-perf` 使用独立 target 目录、thin LTO 和单 codegen unit。产物旁的 `*.build.json` 记录 rustc、profile、RUSTFLAGS、allocator、target 与 SHA-256。PGO 的 `generate` 产出插桩二进制；用它分别训练三种场景，并设置 `LLVM_PROFILE_FILE=/absolute/path/pgo-run/generate/raw/%m-%p.profraw`。之后依次运行 `pgo.sh train`、`pgo.sh merge` 和 `pgo.sh use`。需要当前 rustc 对应的 `llvm-tools-preview`；脚本不会自动安装工具，缺失工具或训练数据时会失败。
+
+`bash scripts/perf/test-build.sh` 会校验非法 profile、缺少 PGO 样本、含空格目录与 manifest 字段。
+
 ## 构建并保留二进制
 
 Linux 需要项目指定 Rust、C/C++ 构建工具、OpenSSL、Git、jq、curl、util-linux、Linux perf 和 Perl。先在独立的源码目录准备基线版本，不能在构建或测量过程中修改源码。使用同一组编译选项构建待比较版本，分开放置二进制，保留基线。
 
 ```sh
-env CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR=/private/path/target-baseline-raw bash scripts/perf/build.sh /private/path/baseline-bin
+env CARGO_BUILD_JOBS=4 bash scripts/perf/build.sh /private/path/baseline-bin
 ```
 
-源码由 `git archive` 复制、没有 `.git` 时，必须通过 `TIDEMQ_PERF_REVISION` 提供完整源版本。`build.sh` 保留 release 默认 mimalloc、行号信息，并对 Rust/C 开启 frame pointer；构建日志、编译器、Cargo 版本、参数、二进制 SHA256 和工具源码 SHA256 都保存在输出目录。
+源码由 `git archive` 复制、没有 `.git` 时，必须通过 `TIDEMQ_PERF_REVISION` 提供完整源版本。`build.sh` 默认使用独立的输出目录 `target/`，保留 release 默认 mimalloc、行号信息，并对 Rust/C 开启 frame pointer；构建日志、编译器、Cargo 版本、参数、二进制 SHA256 和工具源码 SHA256 都保存在输出目录。
 
 每个完整源码版本及原始/观测副本分别使用独立 `CARGO_TARGET_DIR`，并记录目标目录与源码身份。不要在 A/B 或原始/插桩副本之间直接复用同一个编译目标目录：归档保留的文件时间可能早于缓存产物，导致旧工作区 crate 被判为可复用。registry 和 Git 下载缓存可以共享。若复制已有编译缓存，只能在本轮专用副本内先执行 `cargo clean --workspace --locked --offline`，确认工作区 crate 产物已清除后再构建，并保留清理日志；不要清理公共 CI 缓存。示例中的目标目录也应为每个版本和副本换成新的唯一目录。
 

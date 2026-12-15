@@ -131,5 +131,10 @@ opentelemetry-proto = { version = "=0.33.1", default-features = false, features 
 [profile.release]
 debug = "line-tables-only"
 
+[profile.release-perf]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

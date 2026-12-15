@@ -2,16 +2,12 @@
 
 #[path = "single_node_bench/ledger.rs"]
 mod ledger;
+#[path = "single_node_bench/window.rs"]
+mod window;
 #[path = "single_node_bench/workload.rs"]
 mod workload;
 
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    process::ExitCode,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
@@ -28,7 +24,15 @@ enum Case {
     Idle,
 }
 
-#[derive(Parser, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, ValueEnum)]
+pub enum Mode {
+    SendOnly,
+    ReceiveOnly,
+    #[default]
+    FullChain,
+}
+
+#[derive(Clone, Parser, Serialize)]
 #[command(about = "Bounded standalone real-SDK throughput, latency and idle measurement")]
 struct Args {
     #[arg(long)]
@@ -45,6 +49,12 @@ struct Args {
     output_dir: PathBuf,
     #[arg(long, value_enum, default_value_t = Case::Traffic)]
     case: Case,
+    #[arg(long, value_enum, default_value_t = Mode::FullChain)]
+    mode: Mode,
+    #[arg(long, default_value_t = 60)]
+    steady_seconds: u64,
+    #[arg(long, default_value_t = 5)]
+    warmup_seconds: u64,
     #[arg(long, default_value_t = 2048)]
     messages: usize,
     #[arg(long, default_value_t = 1024)]
@@ -61,6 +71,24 @@ struct Args {
     /// Number of topic partitions used by the opt-in multi-group fixture.
     #[arg(long, default_value_t = 1)]
     topic_partitions: u32,
+    #[arg(long, default_value_t = 1)]
+    data_shards: usize,
+    #[arg(long, default_value_t = 1)]
+    connections_per_shard: usize,
+    #[arg(long, default_value_t = 256)]
+    prefetch_messages: u32,
+    #[arg(long, default_value_t = 8 * 1024 * 1024)]
+    prefetch_bytes: u32,
+    #[arg(long, default_value = "explicit")]
+    batch_mode: String,
+    #[arg(long, default_value_t = 1024 * 1024)]
+    max_batch_bytes: usize,
+    #[arg(long, default_value_t = 200)]
+    max_delay_us: u64,
+    #[arg(long, default_value_t = 1024 * 1024 * 1024)]
+    ledger_budget_bytes: usize,
+    #[arg(long, default_value_t = 1)]
+    receive_groups: usize,
     #[arg(long, default_value_t = 10)]
     idle_seconds: u64,
     #[arg(long, default_value_t = 120)]
@@ -82,13 +110,10 @@ impl Args {
             self.endpoint.ip().is_loopback() && self.endpoint.port() > 0,
             "A loopback endpoint with a nonzero port is required"
         );
-        ensure!(
-            (1..=200_000).contains(&self.messages),
-            "Messages must be in 1..=200000"
-        );
+        ensure!(self.messages > 0, "Messages must be greater than zero");
         ensure!(
             (32..=65_536).contains(&self.message_bytes),
-            "Message bytes must be in 32..=65536"
+            "Message bytes must fit the current 32-byte to 64-KiB SDK limit"
         );
         ensure!(
             (1..=32).contains(&self.concurrency) && self.concurrency <= self.messages,
@@ -104,14 +129,77 @@ impl Args {
         );
         ensure!(
             (1..=16).contains(&self.topic_partitions),
-            "Topic partitions must be in 1..=16"
+            "Topic partitions above 16 are unsupported by the current server"
         );
         ensure!(
+            self.data_shards == 1,
+            "data-shards > 1 is unsupported by the current server"
+        );
+        ensure!(
+            self.connections_per_shard == 1,
+            "connections-per-shard > 1 is unsupported by the current SDK"
+        );
+        ensure!(
+            self.prefetch_messages == 256,
+            "Only the current SDK default prefetch-messages=256 is supported"
+        );
+        ensure!(
+            self.prefetch_bytes == 8 * 1024 * 1024,
+            "Only the current SDK default prefetch-bytes=8388608 is supported"
+        );
+        ensure!(
+            self.batch_mode == "explicit",
+            "Only batch-mode=explicit is supported by the current SDK"
+        );
+        ensure!(
+            self.max_batch_bytes == 1024 * 1024,
+            "Non-default max-batch-bytes is unsupported by the current SDK"
+        );
+        ensure!(
+            self.max_delay_us == 200,
+            "Non-default max-delay-us is unsupported by the current SDK"
+        );
+        ensure!(
+            (1..=64).contains(&self.receive_groups),
+            "Receive groups must be in 1..=64"
+        );
+        ensure!(
+            self.mode == Mode::ReceiveOnly || self.receive_groups == 1,
+            "receive-groups > 1 is only supported in receive-only mode"
+        );
+        ensure!(
+            self.steady_seconds == 0
+                || self
+                    .warmup_seconds
+                    .checked_add(self.steady_seconds)
+                    .context("Warmup and steady duration overflow")?
+                    < self.timeout_seconds,
+            "Warmup plus steady duration must fit below the total timeout"
+        );
+        let active_publishers = self
+            .concurrency
+            .checked_mul(self.producer_batch_size)
+            .context("Active publisher count overflow")?;
+        let window_lanes = self
+            .concurrency
+            .checked_mul(self.receive_groups)
+            .context("Window lane count overflow")?;
+        let active_samples = if self.mode == Mode::ReceiveOnly {
             self.messages
-                .checked_mul(self.message_bytes)
-                .context("Payload budget overflow")?
-                <= 512 * 1024 * 1024,
-            "Total payload exceeds 512 MiB"
+                .checked_mul(self.receive_groups)
+                .context("Receive-only seed sample count overflow")?
+        } else {
+            active_publishers
+        };
+        let window_memory = window::WindowLedger::required_active_bytes(active_samples)?
+            .checked_add(window::WindowLedger::required_lane_bytes(window_lanes)?)
+            .context("Minimum window ledger budget overflow")?;
+        let minimum_memory = ledger::Ledger::required_bytes(active_publishers)?
+            .checked_add(window_memory)
+            .context("Minimum active ledger budget overflow")?;
+        ensure!(
+            minimum_memory <= self.ledger_budget_bytes,
+            "Active benchmark state exceeds --ledger-budget-bytes"
         );
         ensure!(
             (1..=60).contains(&self.idle_seconds),
@@ -139,12 +227,22 @@ struct Report<'a> {
     acknowledged_messages_per_second: Option<f64>,
     payload_bytes: Option<u64>,
     payload_bytes_per_second: Option<f64>,
+    raw_bytes_per_sec: Option<f64>,
+    gb_per_sec: Option<f64>,
+    gib_per_sec: Option<f64>,
+    msg_per_sec: Option<f64>,
     wire_bytes: Option<u64>,
     wire_bytes_per_second: Option<f64>,
     replication_bytes: Option<u64>,
     replication_bytes_per_second: Option<f64>,
     send_commit_latency: Option<ledger::Latency>,
-    produce_to_receive_latency: Option<ledger::Latency>,
+    produce_to_receive_latency: Option<window::LatencySummary>,
+    produce_to_ack_latency: Option<window::LatencySummary>,
+    backlog_start: Option<u64>,
+    backlog_end: Option<u64>,
+    backlog_slope_per_sec: Option<f64>,
+    #[serde(skip)]
+    measurement_window: Option<window::Window>,
     sdk_before: Option<serde_json::Value>,
     sdk_after: Option<serde_json::Value>,
     sdk_after_tail: Option<serde_json::Value>,
@@ -177,12 +275,18 @@ async fn run(args: &Args) -> Result<()> {
         .create(&args.output_dir)
         .await
         .context("Create a new output directory")?;
-    let count = if args.case == Case::Traffic {
-        args.messages
-    } else {
-        0
-    };
-    let ledger = Arc::new(Mutex::new(ledger::Ledger::new(count, Id::new_v7()?)?));
+    let budget = Arc::new(ledger::Budget::new(args.ledger_budget_bytes));
+    let ledger = Arc::new(ledger::Ledger::new(
+        Id::new_v7()?,
+        budget.clone(),
+        args.concurrency,
+        args.mode != Mode::FullChain,
+    )?);
+    let window_lanes = args
+        .concurrency
+        .checked_mul(args.receive_groups)
+        .context("Window lane count overflow")?;
+    let samples = Arc::new(window::WindowLedger::new(window_lanes, budget)?);
     let mut report = Report {
         schema_version: 2,
         status: "failed",
@@ -191,12 +295,21 @@ async fn run(args: &Args) -> Result<()> {
         acknowledged_messages_per_second: None,
         payload_bytes: None,
         payload_bytes_per_second: None,
+        raw_bytes_per_sec: None,
+        gb_per_sec: None,
+        gib_per_sec: None,
+        msg_per_sec: None,
         wire_bytes: None,
         wire_bytes_per_second: None,
         replication_bytes: None,
         replication_bytes_per_second: None,
         send_commit_latency: None,
         produce_to_receive_latency: None,
+        produce_to_ack_latency: None,
+        backlog_start: None,
+        backlog_end: None,
+        backlog_slope_per_sec: None,
+        measurement_window: None,
         sdk_before: None,
         sdk_after: None,
         sdk_after_tail: None,
@@ -227,6 +340,7 @@ async fn run(args: &Args) -> Result<()> {
             args,
             client.as_ref().context("Client is unavailable")?,
             &ledger,
+            &samples,
             &mut report,
         )
         .await
@@ -241,12 +355,15 @@ async fn run(args: &Args) -> Result<()> {
         close_client(&client, &mut report).await;
     }
     if result.is_ok() && report.failure.is_none() {
-        match summarize(&ledger, &mut report) {
+        match summarize(&ledger, &samples, &mut report) {
             Ok(()) => report.status = "passed",
             Err(error) => failure(&mut report, &error),
         }
     }
-    let ledger_bytes = serde_json::to_vec(&*workload::lock(&ledger)?)?;
+    let ledger_bytes = serde_json::to_vec(&serde_json::json!({
+        "run_id": workload::lock(&ledger).run_id,
+        "entries": workload::lock(&ledger).entry_count()?,
+    }))?;
     write(args, "ledger.json", ledger_bytes).await?;
     write(args, "report.json", serde_json::to_vec_pretty(&report)?).await?;
     ensure!(
@@ -307,9 +424,10 @@ async fn measure(
     args: &Args,
     client: &Client,
     ledger: &workload::SharedLedger,
+    samples: &workload::SharedWindowLedger,
     report: &mut Report<'_>,
 ) -> Result<()> {
-    let run = workload::lock(ledger)?.run_id;
+    let run = workload::lock(ledger).run_id;
     let tenant_name = format!("perf-{run}");
     let admin = client.admin();
     let tenant = admin
@@ -339,20 +457,21 @@ async fn measure(
         .create_topic_with_partitions(&topic, args.topic_partitions)
         .await
         .context("Create benchmark topic")?;
+    let pending_bytes = args
+        .producer_batch_size
+        .checked_mul(8 * 1024)
+        .context("Producer pending byte budget overflow")?
+        .clamp(8 * 1024 * 1024, 32 * 1024 * 1024);
     let producer = client
         .new_producer(&topic)
         .max_pending_sends(u32::try_from(args.producer_batch_size.max(64))?)
-        .max_pending_bytes(u32::try_from(
-            args.producer_batch_size
-                .saturating_mul(8 * 1024)
-                .clamp(8 * 1024 * 1024, 32 * 1024 * 1024),
-        )?)
+        .max_pending_bytes(u32::try_from(pending_bytes)?)
         .build()
         .await?;
-    let mut consumer = if args.case == Case::Idle {
-        Some(build_consumer(client, &topic).await?)
+    let mut consumers = if args.case == Case::Idle {
+        vec![build_consumer(client, &topic, "perf", args).await?]
     } else {
-        None
+        Vec::new()
     };
     write(
         args,
@@ -371,22 +490,21 @@ async fn measure(
     );
     let result = match args.case {
         Case::Traffic => {
-            let (elapsed, built) =
-                workload::traffic(args, client, &producer, &topic, ledger).await?;
-            consumer = Some(built);
+            let (window, built) =
+                workload::run_window(args, client, &producer, &topic, ledger, samples).await?;
+            report.measurement_window = Some(window);
+            let elapsed = u64::try_from(window.end.duration_since(window.start).as_nanos())?;
+            consumers = built;
             Ok(elapsed)
         }
         Case::Idle => {
             workload::idle(
-                consumer.as_ref().context("Idle consumer is unavailable")?,
+                consumers.first().context("Idle consumer is unavailable")?,
                 args.idle_seconds,
             )
             .await
         }
     };
-    let consumer = consumer
-        .as_ref()
-        .context("Benchmark consumer is unavailable")?;
     report.sdk_after = Some(metrics(client.metrics().snapshot()));
     report.unresolved_sends = producer
         .pending_sends()
@@ -394,7 +512,13 @@ async fn measure(
         .iter()
         .map(|pending| format!("{pending:?}"))
         .collect();
-    report.unresolved_acks = Some(consumer.pending_acks().await?.len());
+    let mut pending_acks = 0_usize;
+    for consumer in &consumers {
+        pending_acks = pending_acks
+            .checked_add(consumer.pending_acks().await?.len())
+            .context("Pending ACK count overflow")?;
+    }
+    report.unresolved_acks = Some(pending_acks);
     report.elapsed_ns = Some(result?);
     ensure!(
         client.metrics().snapshot().unknown == before.unknown,
@@ -404,65 +528,90 @@ async fn measure(
         report.unresolved_sends.is_empty() && report.unresolved_acks == Some(0),
         "Original Pending operations remain unresolved"
     );
-    workload::check_tail(consumer).await?;
-    report.sdk_after_tail = Some(metrics(client.metrics().snapshot()));
+    for consumer in &consumers {
+        workload::check_tail(consumer).await?;
+    }
+    if !consumers.is_empty() {
+        report.sdk_after_tail = Some(metrics(client.metrics().snapshot()));
+    }
     write(args, "finished.json", b"{}\n".to_vec()).await?;
     if args.wait_for_start {
         wait_marker(args, "collected").await?;
     }
-    consumer.close().await?;
+    for consumer in consumers {
+        consumer.close().await?;
+    }
     producer.close().await?;
     Ok(())
 }
 
-async fn build_consumer(client: &Client, topic: &str) -> Result<QueueConsumer> {
+async fn build_consumer(
+    client: &Client,
+    topic: &str,
+    group: &str,
+    args: &Args,
+) -> Result<QueueConsumer> {
     client
-        .new_queue_consumer(topic, "perf")
-        .prefetch_messages(256)
-        .prefetch_bytes(8 * 1024 * 1024)
+        .new_queue_consumer(topic, group)
+        .prefetch_messages(args.prefetch_messages)
+        .prefetch_bytes(args.prefetch_bytes)
         .build()
         .await
         .map_err(anyhow::Error::new)
 }
 
-fn summarize(ledger: &workload::SharedLedger, report: &mut Report<'_>) -> Result<()> {
-    let ledger = workload::lock(ledger)?;
-    ledger.complete()?;
-    if report.configuration.case == Case::Traffic && !report.configuration.profiled {
-        let elapsed = report.elapsed_ns.context("Missing measurement duration")?;
-        ensure!(elapsed > 0, "Measurement duration must be positive");
-        report.acknowledged_messages_per_second =
-            Some(ledger.entries.len() as f64 * 1_000_000_000.0 / elapsed as f64);
-        let payload_bytes = u64::try_from(ledger.entries.len())?
-            .checked_mul(u64::try_from(report.configuration.message_bytes)?)
-            .context("Payload byte count overflow")?;
-        report.payload_bytes = Some(payload_bytes);
-        report.payload_bytes_per_second = Some(bytes_per_second(payload_bytes, elapsed)?);
-        let durations = |committed: bool| -> Result<Vec<u64>> {
-            ledger
-                .entries
-                .iter()
-                .map(|entry| {
-                    let end = if committed {
-                        entry.committed_ns
-                    } else {
-                        entry.received_ns
-                    }
-                    .context("Missing latency endpoint")?;
-                    end.checked_sub(entry.started_ns.context("Missing latency start")?)
-                        .context("Latency timestamp underflow")
-                })
-                .collect()
-        };
-        report.send_commit_latency = ledger::latency(durations(true)?)?;
-        report.produce_to_receive_latency = ledger::latency(durations(false)?)?;
+fn summarize(
+    ledger: &workload::SharedLedger,
+    samples: &workload::SharedWindowLedger,
+    report: &mut Report<'_>,
+) -> Result<()> {
+    if report.configuration.mode == Mode::FullChain {
+        workload::lock(ledger).complete()?;
+    } else {
+        workload::lock(ledger).complete_send_only()?;
+    }
+    if report.configuration.case != Case::Traffic || report.configuration.profiled {
+        return Ok(());
+    }
+    let window = report.measurement_window.context("Missing steady window")?;
+    let mode = match report.configuration.mode {
+        Mode::SendOnly => window::Mode::SendOnly,
+        Mode::ReceiveOnly => window::Mode::ReceiveOnly,
+        Mode::FullChain => window::Mode::FullChain,
+    };
+    let summary = samples.summarize(window, mode)?;
+    report.payload_bytes = Some(summary.raw_bytes);
+    report.payload_bytes_per_second = Some(summary.raw_bytes_per_sec);
+    report.raw_bytes_per_sec = Some(summary.raw_bytes_per_sec);
+    report.gb_per_sec = Some(summary.gb_per_sec);
+    report.gib_per_sec = Some(summary.gib_per_sec);
+    report.msg_per_sec = Some(summary.msg_per_sec);
+    report.acknowledged_messages_per_second = Some(summary.msg_per_sec);
+    report.backlog_start = Some(summary.backlog_start);
+    report.backlog_end = Some(summary.backlog_end);
+    report.backlog_slope_per_sec = Some(summary.backlog_slope_per_sec);
+    let latency = ledger::Latency {
+        samples: usize::try_from(summary.messages)?,
+        p50_ns: summary.p50_ns,
+        p95_ns: summary.p95_ns,
+        p99_ns: summary.p99_ns,
+        p999_ns: summary.p999_ns,
+    };
+    if report.configuration.mode == Mode::SendOnly {
+        report.send_commit_latency = Some(latency);
+    } else if report.configuration.mode == Mode::FullChain {
+        report.produce_to_receive_latency = summary.produce_to_receive_latency;
+        report.produce_to_ack_latency = summary.produce_to_ack_latency;
+    } else {
+        report.produce_to_receive_latency = Some(window::LatencySummary {
+            samples: usize::try_from(summary.messages)?,
+            p50_ns: summary.p50_ns,
+            p95_ns: summary.p95_ns,
+            p99_ns: summary.p99_ns,
+            p999_ns: summary.p999_ns,
+        });
     }
     Ok(())
-}
-
-fn bytes_per_second(bytes: u64, elapsed_ns: u64) -> Result<f64> {
-    ensure!(elapsed_ns > 0, "Measurement duration must be positive");
-    Ok(bytes as f64 * 1_000_000_000.0 / elapsed_ns as f64)
 }
 
 fn metrics(value: MetricsSnapshot) -> serde_json::Value {
@@ -522,18 +671,49 @@ mod tests {
     }
 
     #[test]
-    fn cli_enforces_bounded_memory_concurrency_and_time() {
+    fn payload_above_512_mib_passes_bounded_active_budget_validation() {
+        let mut value = args();
+        let payload_bytes = 512 * 1024 * 1024 + 1;
+        value.messages = 3_033_169;
+        value.message_bytes = 177;
+        value.ledger_budget_bytes = 1024 * 1024;
+        assert_eq!(
+            value.messages.checked_mul(value.message_bytes),
+            Some(payload_bytes)
+        );
+        assert!(value.validate().is_ok());
+    }
+
+    #[test]
+    fn active_memory_budget_does_not_scale_with_timed_message_count() {
+        let mut value = args();
+        value.ledger_budget_bytes = 1024 * 1024;
+        value.messages = usize::MAX;
+        assert!(value.validate().is_ok());
+        value.mode = Mode::ReceiveOnly;
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn cli_enforces_budget_and_current_sdk_capabilities() {
         let mut value = args();
         value.validate().unwrap();
         value.messages = 0;
         assert!(value.validate().is_err());
-        value.messages = 200_001;
+        value.messages = usize::MAX;
+        assert!(value.validate().is_ok());
+        value.messages = 2048;
+        value.ledger_budget_bytes = 1;
         assert!(value.validate().is_err());
-        value.messages = 200_000;
+        value.ledger_budget_bytes = 1024 * 1024 * 1024;
+        value.message_bytes = 256 * 1024 + 1;
+        assert!(value.validate().is_err());
         value.message_bytes = 65_536;
+        assert!(value.validate().is_ok());
+        value.message_bytes = 65_537;
         assert!(value.validate().is_err());
-        value.messages = 4;
         value.message_bytes = 1024;
+        value.messages = 4;
         value.concurrency = 5;
         assert!(value.validate().is_err());
         value.concurrency = 4;
@@ -543,14 +723,49 @@ mod tests {
         value.producer_batch_size = 4_097;
         assert!(value.validate().is_err());
         value.producer_batch_size = 1;
-        value.topic_partitions = 17;
+        value.topic_partitions = 32;
         assert!(value.validate().is_err());
         value.topic_partitions = 1;
+        value.data_shards = 4;
+        assert!(value.validate().is_err());
+        value.data_shards = 1;
+        value.connections_per_shard = 2;
+        assert!(value.validate().is_err());
+        value.connections_per_shard = 1;
+        value.receive_groups = 2;
+        assert!(value.validate().is_err());
+        value.receive_groups = 1;
         value.timeout_seconds = 601;
         assert!(value.validate().is_err());
         value.timeout_seconds = 120;
         value.endpoint = "192.0.2.1:7410".parse().unwrap();
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn receive_groups_are_bounded_by_mode_and_lane_memory_is_budgeted() {
+        let mut value = args();
+        for mode in [Mode::SendOnly, Mode::FullChain] {
+            value.mode = mode;
+            value.receive_groups = 2;
+            assert!(value.validate().is_err());
+        }
+
+        value.mode = Mode::ReceiveOnly;
+        value.receive_groups = 65;
+        assert!(value.validate().is_err());
+
+        value.receive_groups = 2;
+        let lanes = value.concurrency * value.receive_groups;
+        let lane_bytes = window::WindowLedger::required_lane_bytes(lanes).unwrap();
+        let active_samples = value.messages * value.receive_groups;
+        let minimum_memory = ledger::Ledger::required_bytes(value.concurrency).unwrap()
+            + window::WindowLedger::required_active_bytes(active_samples).unwrap()
+            + lane_bytes;
+        value.ledger_budget_bytes = minimum_memory - 1;
+        assert!(value.validate().is_err());
+        value.ledger_budget_bytes = minimum_memory;
+        assert!(value.validate().is_ok());
     }
 
     #[test]
@@ -574,15 +789,6 @@ mod tests {
         value.validate().unwrap();
         value.request_timeout_seconds = 121;
         assert!(value.validate().is_err());
-    }
-
-    #[test]
-    fn payload_throughput_reports_bytes_per_second() {
-        assert_eq!(
-            bytes_per_second(1_000_000, 1_000_000_000).unwrap(),
-            1_000_000.0
-        );
-        assert!(bytes_per_second(1, 0).is_err());
     }
 
     #[tokio::test]
@@ -613,13 +819,8 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let entries = ledger.get("entries").unwrap().as_array().unwrap();
-        assert_eq!(entries.len(), 4);
-        assert!(
-            entries
-                .iter()
-                .all(|entry| entry.get("started_ns").unwrap().is_null())
-        );
+        let entries = ledger.get("entries").and_then(serde_json::Value::as_u64);
+        assert_eq!(entries, Some(0));
         assert!(run(&value).await.is_err());
         tokio::fs::remove_dir_all(value.output_dir).await.unwrap();
     }
